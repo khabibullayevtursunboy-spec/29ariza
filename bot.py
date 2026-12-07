@@ -59,7 +59,7 @@ def _parse_admin_id(value: str) -> int:
 ADMIN_ID = _parse_admin_id(os.getenv("ADMIN_ID", "0"))
 SCHOOL_NAME = os.getenv("SCHOOL_NAME", "Maktabimiz").strip() or "Maktabimiz"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
 # ================================================================
 
 BTN_ARIZA = "?? Ariza qoldirish"
