@@ -56,10 +56,24 @@ def _parse_admin_id(value: str) -> int:
         logging.warning("ADMIN_ID noto'g'ri formatda: %r", value)
         return 0
 
+def _normalize_groq_model(name: str) -> str:
+    name = (name or "").strip()
+    aliases = {
+        "openai/gpt-oss-120": "openai/gpt-oss-120b",
+        "gpt-oss-120": "openai/gpt-oss-120b",
+        "gpt-oss-120b": "openai/gpt-oss-120b",
+        "openai/gpt-oss-20": "openai/gpt-oss-20b",
+        "gpt-oss-20": "openai/gpt-oss-20b",
+        "gpt-oss-20b": "openai/gpt-oss-20b",
+        "llama-3.3-70b-versatile": "openai/gpt-oss-120b",
+        "llama-3.1-8b-instant": "openai/gpt-oss-20b",
+    }
+    return aliases.get(name, name) or "openai/gpt-oss-120b"
+
 ADMIN_ID = _parse_admin_id(os.getenv("ADMIN_ID", "0"))
 SCHOOL_NAME = os.getenv("SCHOOL_NAME", "Maktabimiz").strip() or "Maktabimiz"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+GROQ_MODEL = _normalize_groq_model(os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"))
 # ================================================================
 
 BTN_ARIZA = "?? Ariza qoldirish"
@@ -83,6 +97,7 @@ class Form(StatesGroup):
     name = State()
     phone = State()
     text = State()
+    confirm = State()
 
 
 class AdminReply(StatesGroup):
@@ -174,6 +189,19 @@ async def ask_groq(user_text: str, mode: str) -> str:
             "Faqat e'lon matnini ber.\n\n"
             f"Ma'lumot: {user_text}"
         ),
+        "review_ariza": (
+            "Quyida o'quvchi/ota-ona yozgan ariza matni bor. Uni tekshir va maktab direktoriga yuborishga "
+            "yaroqli, rasmiy, tushunarli va xushmuomala ko'rinishga keltir. Mazmunni o'zgartirma, "
+            "yangi fakt qo'shma. Agar muhim ma'lumot yetishmasa (sana, sinf, sabab), matn oxirida "
+            "qisqa 'Eslatma:' qatorida ayt. Faqat yakuniy matnni ber.\n\n"
+            f"Ariza: {user_text}"
+        ),
+        "review_taklif": (
+            "Quyida o'quvchi/ota-ona yozgan taklif matni bor. Uni tekshir va maktab ma'muriyatiga "
+            "yuborishga yaroqli, aniq, hurmatli ko'rinishga keltir. Mazmunni o'zgartirma, yangi fakt qo'shma. "
+            "Agar taklif noaniq bo'lsa, matn oxirida qisqa 'Eslatma:' qatorida ayt. Faqat yakuniy matnni ber.\n\n"
+            f"Taklif: {user_text}"
+        ),
     }
     prompt = prompts.get(mode, user_text)
 
@@ -184,15 +212,15 @@ async def ask_groq(user_text: str, mode: str) -> str:
                 {"role": "system", "content": AI_SYSTEM},
                 {"role": "user", "content": prompt},
             ],
-            temperature=0.4,
-            max_tokens=800,
+            temperature=0.3,
+            max_tokens=900,
         )
         return (resp.choices[0].message.content or "").strip()
 
     try:
         return await asyncio.to_thread(_call)
     except Exception:
-        logging.exception("Groq xatosi")
+        logging.exception("Groq xatosi (model=%s)", GROQ_MODEL)
         return "AI bilan bog'lanishda xatolik yuz berdi. Birozdan so'ng urinib ko'ring."
 
 
@@ -426,16 +454,22 @@ async def get_phone_text(message: Message, state: FSMContext):
     await message.answer("Endi xabaringiz matnini yozing:", reply_markup=cancel_kb())
 
 
-# ---------- Matn va adminga yuborish ----------
-@router.message(Form.text, F.text)
-async def get_text(message: Message, state: FSMContext, bot: Bot):
-    body = message.text.strip()
-    if len(body) < 5:
-        await message.answer("Xabar juda qisqa. Iltimos, batafsilroq yozing.")
-        return
+# ---------- Matn: AI tekshiradi, keyin tasdiqlanadi ----------
+def confirm_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="? Tasdiqlash va yuborish")],
+            [KeyboardButton(text="?? Tahrirlash")],
+            [KeyboardButton(text=BTN_CANCEL)],
+        ],
+        resize_keyboard=True,
+    )
 
+
+async def _deliver_to_admin(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     kind = data["kind"]
+    body = (data.get("final_text") or "").strip()
     icon = "??" if kind == "Ariza" else "??"
     user = message.from_user
     username = f"@{user.username}" if user.username else "-"
@@ -472,6 +506,62 @@ async def get_text(message: Message, state: FSMContext, bot: Bot):
         f"? {kind} qabul qilindi va direktorga yuborildi. Rahmat!",
         reply_markup=main_menu(),
     )
+
+
+@router.message(Form.text, F.text)
+async def get_text(message: Message, state: FSMContext, bot: Bot):
+    body = message.text.strip()
+    if len(body) < 5:
+        await message.answer("Xabar juda qisqa. Iltimos, batafsilroq yozing.")
+        return
+
+    data = await state.get_data()
+    kind = data["kind"]
+    review_mode = "review_ariza" if kind == "Ariza" else "review_taklif"
+
+    wait = await message.answer("?? AI xabaringizni tekshirmoqda...")
+    reviewed = await ask_groq(body, review_mode)
+    try:
+        await wait.delete()
+    except Exception:
+        pass
+
+    # Agar AI xato qaytarsa, foydalanuvchi matnini o'zini yuboramiz
+    if not reviewed or reviewed.startswith("AI bilan bog'lanishda xatolik") or reviewed.startswith("AI hozir sozlanmagan"):
+        final_text = body
+        note = "?? AI tekshiruvi hozir ishlamadi, xabaringiz asl holicha yuborilishi mumkin."
+    else:
+        final_text = reviewed
+        note = "?? AI matnni tekshirib, rasmiy ko'rinishga keltirdi."
+
+    await state.update_data(original_text=body, final_text=final_text)
+    await state.set_state(Form.confirm)
+    await message.answer(
+        f"{note}\n\n<b>Yakuniy matn:</b>\n{html.escape(final_text)}",
+        reply_markup=confirm_kb(),
+    )
+
+
+@router.message(Form.confirm, F.text == "? Tasdiqlash va yuborish")
+async def confirm_send(message: Message, state: FSMContext, bot: Bot):
+    await _deliver_to_admin(message, state, bot)
+
+
+@router.message(Form.confirm, F.text == "?? Tahrirlash")
+async def confirm_edit(message: Message, state: FSMContext):
+    await state.set_state(Form.text)
+    await message.answer("Yangi matnni yuboring (yoki tuzatilgan matnni yozing):", reply_markup=cancel_kb())
+
+
+@router.message(Form.confirm, F.text)
+async def confirm_edit_by_text(message: Message, state: FSMContext, bot: Bot):
+    # Foydalanuvchi tugma o'rniga yangi matn yuborsa - uni tahrir sifatida qabul qilib, qayta AI tekshiruvdan o'tkazamiz
+    text = message.text.strip()
+    if len(text) < 5:
+        await message.answer("Matn juda qisqa. Iltimos, batafsilroq yozing.", reply_markup=confirm_kb())
+        return
+    await state.set_state(Form.text)
+    await get_text(message, state, bot)
 
 
 @router.message(Form.text)
